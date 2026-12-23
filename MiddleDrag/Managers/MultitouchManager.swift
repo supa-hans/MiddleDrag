@@ -920,6 +920,7 @@ public final class MultitouchManager: @unchecked Sendable {
             && event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
         {
             logScroll("scrollIn", event)
+            if sawThreeFingers { systemIsScrolling = true }
         }
         // Our own replayed events, and real mouse wheels, pass untouched
         if !isEnabled
@@ -931,6 +932,11 @@ public final class MultitouchManager: @unchecked Sendable {
                 ZoomDebug.change(
                     "scroll", "untouched",
                     "enabled=\(isEnabled) continuous=\(event.getIntegerValueField(.scrollWheelEventIsContinuous))")
+            }
+            if isEnabled && event.getIntegerValueField(.eventSourceUserData) != 0x4D44
+                && event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            {
+                invertZoomIfWanted(event)
             }
             return unsafe Unmanaged.passUnretained(event)
         }
@@ -972,8 +978,88 @@ public final class MultitouchManager: @unchecked Sendable {
         guard !scrollIsBlocked else { return }
         ZoomDebug.change("replay", "posting", "middleHeld=\(ZoomDebug.middleHeld)")
         event.setIntegerValueField(.eventSourceUserData, value: 0x4D44)
+        invertZoomIfWanted(event)
         event.post(tap: .cgSessionEventTap)
         logScroll("scrollOut", event, extra: "held=\(Int((CACurrentMediaTime() - arrived) * 1000))")
+    }
+
+    // MARK: - Zoom workaround and invert (RuneLite only)
+
+    // With macOS three finger drag on, macOS often sends no scroll after a finger is
+    // lifted until every finger is up. In that case we make the scroll from finger movement.
+
+    private var sawThreeFingers = false
+    /// macOS is scrolling by itself during this two finger stretch, so we must not add to it
+    private var systemIsScrolling = false
+    private var lastZoomY: Float?
+    private var zoomTravel: Float = 0
+    private var zoomRemainder: Double = 0
+    /// Movement (fraction of trackpad height) before we step in, giving macOS time to scroll first
+    private let zoomStartTravel: Float = 0.015
+
+    private var runeLiteIsFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix("net.runelite") == true
+    }
+
+    /// defaults write com.middledrag.MiddleDrag invertZoom -bool true
+    private var zoomIsInverted: Bool {
+        UserDefaults.standard.bool(forKey: "invertZoom") && runeLiteIsFrontmost
+    }
+
+    private func invertZoomIfWanted(_ event: CGEvent) {
+        guard zoomIsInverted else { return }
+        let line = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        let point = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        // Order matters: setting the line delta overwrites the other two
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: -line)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -fixed)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: -point)
+    }
+
+    /// `heights` holds the vertical position of each finger actually touching
+    private func noteTouchesForZoom(_ heights: [Float]) {
+        if heights.count >= 3 { sawThreeFingers = true }
+        if heights.isEmpty { sawThreeFingers = false }
+        guard sawThreeFingers, heights.count == 2 else {
+            systemIsScrolling = false
+            lastZoomY = nil
+            zoomTravel = 0
+            zoomRemainder = 0
+            return
+        }
+        let y = (heights[0] + heights[1]) / 2
+        defer { lastZoomY = y }
+        // While still locked, only remember the position
+        guard let last = lastZoomY, !scrollIsBlocked, !systemIsScrolling, runeLiteIsFrontmost
+        else { return }
+
+        let movement = y - last
+        zoomTravel += abs(movement)
+        guard zoomTravel >= zoomStartTravel else { return }
+
+        // Match the direction macOS would use
+        let natural =
+            UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool ?? true
+        // Pixels for a full trackpad height: defaults write ... zoomScale -float 800
+        let stored = UserDefaults.standard.double(forKey: "zoomScale")
+        let scale = stored > 0 ? stored : 600
+        zoomRemainder += Double(natural ? -movement : movement) * scale
+        let pixels = Int32(zoomRemainder.rounded(.towardZero))
+        guard pixels != 0 else { return }
+        zoomRemainder -= Double(pixels)
+
+        guard
+            let event = CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                wheel1: pixels, wheel2: 0, wheel3: 0)
+        else { return }
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        event.setIntegerValueField(.eventSourceUserData, value: 0x4D44)
+        invertZoomIfWanted(event)
+        event.post(tap: .cgSessionEventTap)
+        ZoomDebug.log(
+            "synth dy=\(pixels) leftHeld=\(CGEventSource.buttonState(.combinedSessionState, button: .left))")
     }
 
     // MARK: - Private Methods
@@ -1045,8 +1131,16 @@ extension MultitouchManager: DeviceMonitorDelegate {
 
         // Scroll filter state lives on the main thread, where the event tap runs
         let fingersForScroll = Int(count)
-        DispatchQueue.main.async { [weak self] in
+        var heights: [Float] = []
+        for i in 0..<fingersForScroll {
+            let touch = unsafe touches.assumingMemoryBound(to: MTTouch.self)[i]
+            if touch.state == 3 || touch.state == 4 {
+                heights.append(touch.normalizedVector.position.y)
+            }
+        }
+        DispatchQueue.main.async { [weak self, heights] in
             self?.noteFingersForScroll(fingersForScroll)
+            self?.noteTouchesForZoom(heights)
         }
 
         // Update safe finger count immediately
