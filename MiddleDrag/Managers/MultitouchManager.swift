@@ -1,34 +1,6 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import os
-
-/// Temporary diagnostics for the zoom bug. Logs only when something changes. Read with:
-/// log show --last 10m --predicate 'category == "zoomdebug"'
-private enum ZoomDebug {
-    private static let logger = Logger(subsystem: "com.middledrag.MiddleDrag", category: "zoomdebug")
-    private static let last = OSAllocatedUnfairLock(initialState: [String: String]())
-
-    static func log(_ message: String) {
-        // .notice is kept on disk, so it can be read after the test
-        logger.notice("\(message, privacy: .public)")
-    }
-
-    /// Logs only if `key` differs from the previous call for this `topic`
-    static func change(_ topic: String, _ key: String, _ detail: @autoclosure () -> String = "") {
-        let changed = last.withLock { seen -> Bool in
-            if seen[topic] == key { return false }
-            seen[topic] = key
-            return true
-        }
-        if changed { log("\(topic) \(key) \(detail())") }
-    }
-
-    /// Whether macOS thinks the middle button is held down
-    static var middleHeld: Bool {
-        CGEventSource.buttonState(.combinedSessionState, button: .center)
-    }
-}
 
 /// Main manager that coordinates multitouch monitoring and gesture recognition
 /// Thread-safety: Uses internal gestureQueue for synchronization of touch processing
@@ -203,8 +175,6 @@ public final class MultitouchManager: @unchecked Sendable {
         guard !isMonitoring && !isPollingForDevices else { return }
 
         applyConfiguration()
-        ZoomDebug.log(
-            "start relift=\(configuration.allowReliftDuringDrag) scrollDelay=\(scrollDelaySeconds)")
         let eventTapSuccess = eventTapSetupFactory()
 
         if !eventTapSuccess {
@@ -863,11 +833,6 @@ public final class MultitouchManager: @unchecked Sendable {
     private let momentumSeconds = 0.5
 
     private func noteFingersForScroll(_ count: Int) {
-        defer {
-            ZoomDebug.change(
-                "lock", "locked=\(scrollLocked)",
-                "fingers=\(count) dragging=\(isActivelyDragging) middleHeld=\(ZoomDebug.middleHeld)")
-        }
         if count == 0 {
             if scrollLocked {
                 scrollBlockedUntil = CACurrentMediaTime() + momentumSeconds
@@ -905,22 +870,12 @@ public final class MultitouchManager: @unchecked Sendable {
         scrollLocked || CACurrentMediaTime() < scrollBlockedUntil
     }
 
-    /// One line per trackpad scroll step, to see whether holding steps makes them uneven
-    private func logScroll(_ direction: String, _ event: CGEvent, extra: String = "") {
-        ZoomDebug.log(
-            "\(direction) t=\(Int(CACurrentMediaTime() * 1000)) src=\(event.timestamp) "
-                + "dy=\(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)) "
-                + "dx=\(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)) "
-                + "phase=\(event.getIntegerValueField(.scrollWheelEventScrollPhase)) "
-                + "momentum=\(event.getIntegerValueField(.scrollWheelEventMomentumPhase)) \(extra)")
-    }
-
     private func filterScroll(_ event: CGEvent) -> Unmanaged<CGEvent>? {
         if event.getIntegerValueField(.eventSourceUserData) != 0x4D44
             && event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+            && sawThreeFingers
         {
-            logScroll("scrollIn", event)
-            if sawThreeFingers { systemIsScrolling = true }
+            systemIsScrolling = true
         }
         // Our own replayed events, and real mouse wheels, pass untouched
         if !isEnabled
@@ -928,11 +883,6 @@ public final class MultitouchManager: @unchecked Sendable {
             || event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0
             || (scrollDelaySeconds <= 0 && !scrollIsBlocked)
         {
-            if event.getIntegerValueField(.eventSourceUserData) != 0x4D44 {
-                ZoomDebug.change(
-                    "scroll", "untouched",
-                    "enabled=\(isEnabled) continuous=\(event.getIntegerValueField(.scrollWheelEventIsContinuous))")
-            }
             if isEnabled && event.getIntegerValueField(.eventSourceUserData) != 0x4D44
                 && event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
             {
@@ -942,15 +892,9 @@ public final class MultitouchManager: @unchecked Sendable {
         }
 
         if scrollIsBlocked {
-            ZoomDebug.change(
-                "scroll", "dropped",
-                "locked=\(scrollLocked) fingers=\(currentFingerCount) middleHeld=\(ZoomDebug.middleHeld)")
             dropHeldScrolls()
             return nil
         }
-        ZoomDebug.change(
-            "scroll", "held",
-            "fingers=\(currentFingerCount) middleHeld=\(ZoomDebug.middleHeld)")
 
         // Delay each step by the same amount, so the spacing between steps is unchanged
         guard let copy = event.copy() else {
@@ -958,29 +902,25 @@ public final class MultitouchManager: @unchecked Sendable {
         }
         heldScrolls.append(copy)
         let generation = scrollGeneration
-        let arrived = CACurrentMediaTime()
         DispatchQueue.main.asyncAfter(deadline: .now() + scrollDelaySeconds) { [weak self] in
-            self?.releaseNextScroll(generation, arrived: arrived)
+            self?.releaseNextScroll(generation)
         }
         return nil
     }
 
     private func dropHeldScrolls() {
-        ZoomDebug.change("replay", "stopped")
         heldScrolls.removeAll()
         scrollGeneration += 1
     }
 
     /// No third finger arrived in time, so this was a normal scroll: send it on
-    private func releaseNextScroll(_ generation: Int, arrived: Double) {
+    private func releaseNextScroll(_ generation: Int) {
         guard generation == scrollGeneration, !heldScrolls.isEmpty else { return }
         let event = heldScrolls.removeFirst()
         guard !scrollIsBlocked else { return }
-        ZoomDebug.change("replay", "posting", "middleHeld=\(ZoomDebug.middleHeld)")
         event.setIntegerValueField(.eventSourceUserData, value: 0x4D44)
         invertZoomIfWanted(event)
         event.post(tap: .cgSessionEventTap)
-        logScroll("scrollOut", event, extra: "held=\(Int((CACurrentMediaTime() - arrived) * 1000))")
     }
 
     // MARK: - Zoom workaround and invert (RuneLite only)
@@ -1058,8 +998,6 @@ public final class MultitouchManager: @unchecked Sendable {
         event.setIntegerValueField(.eventSourceUserData, value: 0x4D44)
         invertZoomIfWanted(event)
         event.post(tap: .cgSessionEventTap)
-        ZoomDebug.log(
-            "synth dy=\(pixels) leftHeld=\(CGEventSource.buttonState(.combinedSessionState, button: .left))")
     }
 
     // MARK: - Private Methods
@@ -1101,24 +1039,6 @@ public final class MultitouchManager: @unchecked Sendable {
 // MARK: - DeviceMonitorDelegate
 
 extension MultitouchManager: DeviceMonitorDelegate {
-    /// Every contact the trackpad reports, including ones the gesture recognizer ignores.
-    /// State 3 and 4 are fingers it counts.
-    private func logTouches(_ touches: UnsafeMutableRawPointer, count: Int) {
-        var states: [String] = []
-        var details: [String] = []
-        for i in 0..<count {
-            let touch = unsafe touches.assumingMemoryBound(to: MTTouch.self)[i]
-            let position = touch.normalizedVector.position
-            states.append("\(touch.state)")
-            details.append(
-                unsafe String(
-                    format: "(x %.2f y %.2f size %.2f)", position.x, position.y, touch.zTotal))
-        }
-        ZoomDebug.change(
-            "touch", "count=\(count) states=\(states.joined(separator: ","))",
-            details.joined(separator: " "))
-    }
-
     func deviceMonitor(
         _ monitor: DeviceMonitor,
         didReceiveTouches touches: UnsafeMutableRawPointer,
@@ -1126,8 +1046,6 @@ extension MultitouchManager: DeviceMonitorDelegate {
         timestamp: Double
     ) {
         guard isEnabled else { return }
-
-        logTouches(touches, count: Int(count))
 
         // Scroll filter state lives on the main thread, where the event tap runs
         let fingersForScroll = Int(count)
@@ -1195,7 +1113,6 @@ extension MultitouchManager: GestureRecognizerDelegate {
     // approach trades minimal event leakage for responsiveness.
 
     func gestureRecognizerDidStart(_ recognizer: GestureRecognizer, at position: MTPoint) {
-        ZoomDebug.log("gesture start fingers=\(currentFingerCount)")
         // Check title bar passthrough at gesture START to decide if we should handle this gesture
         // This must happen before setting isInThreeFingerGesture to allow system to handle it
         if shouldSkipGestureForTitleBar() {
@@ -1213,7 +1130,6 @@ extension MultitouchManager: GestureRecognizerDelegate {
     }
 
     func gestureRecognizerDidTap(_ recognizer: GestureRecognizer) {
-        ZoomDebug.log("gesture tap fingers=\(currentFingerCount)")
         // Skip if this gesture is being passed through to system (e.g., title bar drag)
         if shouldPassThroughCurrentGesture {
             shouldPassThroughCurrentGesture = false
@@ -1306,7 +1222,6 @@ extension MultitouchManager: GestureRecognizerDelegate {
     }
 
     func gestureRecognizerDidBeginDragging(_ recognizer: GestureRecognizer) {
-        ZoomDebug.log("gesture beginDrag fingers=\(currentFingerCount)")
         // Skip if this gesture is being passed through to system (e.g., title bar drag)
         if shouldPassThroughCurrentGesture {
             return  // Don't reset flag here - will be reset when gesture ends
@@ -1384,7 +1299,6 @@ extension MultitouchManager: GestureRecognizerDelegate {
         let delta = data.frameDelta(from: configuration)
 
         guard delta.x != 0 || delta.y != 0 else { return }
-        ZoomDebug.change("orbit", "fingers=\(data.fingerCount)", "rawCount=\(currentFingerCount)")
 
         let baseScaleFactor: CGFloat = 1600.0 * CGFloat(configuration.sensitivity)
         // Use symmetric scaling for both axes - previous horizontal restrictions caused
@@ -1396,7 +1310,6 @@ extension MultitouchManager: GestureRecognizerDelegate {
     }
 
     func gestureRecognizerDidEndDragging(_ recognizer: GestureRecognizer) {
-        ZoomDebug.log("gesture endDrag fingers=\(currentFingerCount)")
         // Reset pass-through flag
         let wasPassingThrough = shouldPassThroughCurrentGesture
         shouldPassThroughCurrentGesture = false
@@ -1418,7 +1331,6 @@ extension MultitouchManager: GestureRecognizerDelegate {
     }
 
     func gestureRecognizerDidCancel(_ recognizer: GestureRecognizer) {
-        ZoomDebug.log("gesture cancel fingers=\(currentFingerCount)")
         // Cancel from early state (e.g., possibleTap) - reset state
         shouldPassThroughCurrentGesture = false
         DispatchQueue.main.async { [weak self] in
@@ -1429,7 +1341,6 @@ extension MultitouchManager: GestureRecognizerDelegate {
     }
 
     func gestureRecognizerDidCancelDragging(_ recognizer: GestureRecognizer) {
-        ZoomDebug.log("gesture cancelDrag fingers=\(currentFingerCount)")
         // Cancel drag immediately - user added 4th finger for Mission Control
         shouldPassThroughCurrentGesture = false
         DispatchQueue.main.async { [weak self] in
