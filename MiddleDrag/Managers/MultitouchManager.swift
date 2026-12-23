@@ -816,8 +816,20 @@ public final class MultitouchManager: @unchecked Sendable {
     /// Bumped when held scrolls are thrown away, so their timers do nothing
     private var scrollGeneration = 0
 
-    /// Every trackpad scroll step is delayed by this much, to give a third finger time to land
-    private let scrollDelaySeconds = 0.07
+    /// Every trackpad scroll step is delayed by this much, to give a third finger time to land.
+    /// Change without rebuilding: defaults write com.middledrag.MiddleDrag scrollDelay -float 0.05
+    private let scrollDelaySeconds =
+        UserDefaults.standard.object(forKey: "scrollDelay") == nil
+        ? 0.07 : UserDefaults.standard.double(forKey: "scrollDelay")
+    /// Stops macOS bunching our timers while the app sits in the background (App Nap)
+    private let scrollActivity = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+        reason: "Passing trackpad scroll events on time")
+
+    /// When the pad went back down to two fingers after a three finger gesture
+    private var twoFingersSince: Double?
+    /// Two fingers must stay this long to count as "I want to zoom now"
+    private let unlockSeconds = 0.2
     private let momentumSeconds = 0.5
 
     private func noteFingersForScroll(_ count: Int) {
@@ -832,6 +844,21 @@ public final class MultitouchManager: @unchecked Sendable {
         if !fingersWereDown {
             fingersWereDown = true
             scrollBlockedUntil = 0  // a new touch may scroll again
+        }
+        // Back to two fingers and staying there: allow zooming again.
+        // Lifting all fingers one after another is quicker than this, so it stays blocked.
+        let stillDragging = configuration.allowReliftDuringDrag && isActivelyDragging
+        if scrollLocked && count == 2 && !stillDragging {
+            let now = CACurrentMediaTime()
+            if let since = twoFingersSince {
+                if now - since >= unlockSeconds {
+                    scrollLocked = false
+                }
+            } else {
+                twoFingersSince = now
+            }
+        } else {
+            twoFingersSince = nil
         }
         if count == 3 {
             scrollLocked = true
@@ -848,6 +875,7 @@ public final class MultitouchManager: @unchecked Sendable {
         if !isEnabled
             || event.getIntegerValueField(.eventSourceUserData) == 0x4D44
             || event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0
+            || (scrollDelaySeconds <= 0 && !scrollIsBlocked)
         {
             return unsafe Unmanaged.passUnretained(event)
         }
