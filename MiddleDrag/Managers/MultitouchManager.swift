@@ -813,10 +813,11 @@ public final class MultitouchManager: @unchecked Sendable {
     /// Momentum scrolling is ignored until this time
     private var scrollBlockedUntil: Double = 0
     private var heldScrolls: [CGEvent] = []
-    private var holdID = 0
+    /// Bumped when held scrolls are thrown away, so their timers do nothing
+    private var scrollGeneration = 0
 
-    /// How long the start of a scroll waits for a third finger
-    private let scrollHoldSeconds = 0.1
+    /// Every trackpad scroll step is delayed by this much, to give a third finger time to land
+    private let scrollDelaySeconds = 0.07
     private let momentumSeconds = 0.5
 
     private func noteFingersForScroll(_ count: Int) {
@@ -834,7 +835,7 @@ public final class MultitouchManager: @unchecked Sendable {
         }
         if count == 3 {
             scrollLocked = true
-            heldScrolls.removeAll()  // the two finger start was not a real scroll
+            dropHeldScrolls()  // the two finger start was not a real scroll
         }
     }
 
@@ -852,38 +853,34 @@ public final class MultitouchManager: @unchecked Sendable {
         }
 
         if scrollIsBlocked {
-            heldScrolls.removeAll()
+            dropHeldScrolls()
             return nil
         }
 
-        // Phase 1 means "a trackpad scroll has just begun"
-        let began = event.getIntegerValueField(.scrollWheelEventScrollPhase) == 1
-        if began {
-            flushHeldScrolls()
-            holdID += 1
-            let id = holdID
-            DispatchQueue.main.asyncAfter(deadline: .now() + scrollHoldSeconds) { [weak self] in
-                guard let self, self.holdID == id else { return }
-                self.flushHeldScrolls()
-            }
+        // Delay each step by the same amount, so the spacing between steps is unchanged
+        guard let copy = event.copy() else {
+            return unsafe Unmanaged.passUnretained(event)
         }
-
-        if began || !heldScrolls.isEmpty, let copy = event.copy() {
-            heldScrolls.append(copy)
-            return nil
+        heldScrolls.append(copy)
+        let generation = scrollGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + scrollDelaySeconds) { [weak self] in
+            self?.releaseNextScroll(generation)
         }
-        return unsafe Unmanaged.passUnretained(event)
+        return nil
     }
 
-    /// No third finger arrived, so this was a normal scroll: send it on
-    private func flushHeldScrolls() {
-        let events = heldScrolls
+    private func dropHeldScrolls() {
         heldScrolls.removeAll()
+        scrollGeneration += 1
+    }
+
+    /// No third finger arrived in time, so this was a normal scroll: send it on
+    private func releaseNextScroll(_ generation: Int) {
+        guard generation == scrollGeneration, !heldScrolls.isEmpty else { return }
+        let event = heldScrolls.removeFirst()
         guard !scrollIsBlocked else { return }
-        for event in events {
-            event.setIntegerValueField(.eventSourceUserData, value: 0x4D44)
-            event.post(tap: .cgSessionEventTap)
-        }
+        event.setIntegerValueField(.eventSourceUserData, value: 0x4D44)
+        event.post(tap: .cgSessionEventTap)
     }
 
     // MARK: - Private Methods
