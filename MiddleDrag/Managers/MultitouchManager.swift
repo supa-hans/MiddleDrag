@@ -905,7 +905,22 @@ public final class MultitouchManager: @unchecked Sendable {
         scrollLocked || CACurrentMediaTime() < scrollBlockedUntil
     }
 
+    /// One line per trackpad scroll step, to see whether holding steps makes them uneven
+    private func logScroll(_ direction: String, _ event: CGEvent, extra: String = "") {
+        ZoomDebug.log(
+            "\(direction) t=\(Int(CACurrentMediaTime() * 1000)) src=\(event.timestamp) "
+                + "dy=\(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)) "
+                + "dx=\(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)) "
+                + "phase=\(event.getIntegerValueField(.scrollWheelEventScrollPhase)) "
+                + "momentum=\(event.getIntegerValueField(.scrollWheelEventMomentumPhase)) \(extra)")
+    }
+
     private func filterScroll(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        if event.getIntegerValueField(.eventSourceUserData) != 0x4D44
+            && event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+        {
+            logScroll("scrollIn", event)
+        }
         // Our own replayed events, and real mouse wheels, pass untouched
         if !isEnabled
             || event.getIntegerValueField(.eventSourceUserData) == 0x4D44
@@ -937,8 +952,9 @@ public final class MultitouchManager: @unchecked Sendable {
         }
         heldScrolls.append(copy)
         let generation = scrollGeneration
+        let arrived = CACurrentMediaTime()
         DispatchQueue.main.asyncAfter(deadline: .now() + scrollDelaySeconds) { [weak self] in
-            self?.releaseNextScroll(generation)
+            self?.releaseNextScroll(generation, arrived: arrived)
         }
         return nil
     }
@@ -950,13 +966,14 @@ public final class MultitouchManager: @unchecked Sendable {
     }
 
     /// No third finger arrived in time, so this was a normal scroll: send it on
-    private func releaseNextScroll(_ generation: Int) {
+    private func releaseNextScroll(_ generation: Int, arrived: Double) {
         guard generation == scrollGeneration, !heldScrolls.isEmpty else { return }
         let event = heldScrolls.removeFirst()
         guard !scrollIsBlocked else { return }
         ZoomDebug.change("replay", "posting", "middleHeld=\(ZoomDebug.middleHeld)")
         event.setIntegerValueField(.eventSourceUserData, value: 0x4D44)
         event.post(tap: .cgSessionEventTap)
+        logScroll("scrollOut", event, extra: "held=\(Int((CACurrentMediaTime() - arrived) * 1000))")
     }
 
     // MARK: - Private Methods
