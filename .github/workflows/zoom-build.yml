@@ -1,0 +1,35 @@
+name: Zoom fix build
+
+on:
+  push:
+    branches: [scroll-zoom-fix]
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          xcodebuild \
+            -project MiddleDrag.xcodeproj \
+            -scheme MiddleDrag \
+            -configuration Release \
+            -derivedDataPath build \
+            MACOSX_DEPLOYMENT_TARGET=15.0 \
+            PRODUCT_BUNDLE_IDENTIFIER=com.middledrag.MiddleDrag \
+            OTHER_LDFLAGS="-F/System/Library/PrivateFrameworks -framework MultitouchSupport -framework CoreFoundation -framework CoreGraphics" \
+            FRAMEWORK_SEARCH_PATHS=/System/Library/PrivateFrameworks \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            ARCHS=arm64
+
+      # Zip here so the app keeps its permissions and signature
+      - name: Zip app
+        run: ditto -c -k --keepParent build/Build/Products/Release/MiddleDrag.app MiddleDrag.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiddleDrag
+          path: MiddleDrag.zip

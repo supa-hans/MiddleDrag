@@ -648,6 +648,8 @@ public final class MultitouchManager: @unchecked Sendable {
         eventMask |= (1 << CGEventType.otherMouseDown.rawValue)
         eventMask |= (1 << CGEventType.otherMouseUp.rawValue)
         eventMask |= (1 << CGEventType.otherMouseDragged.rawValue)
+        // Scroll events, so a three finger drag can't also zoom (not a gesture event)
+        eventMask |= (1 << CGEventType.scrollWheel.rawValue)
 
         // NOTE: We intentionally do NOT intercept gesture events (29-32)
         // Doing so causes Mission Control and other system gestures to freeze
@@ -722,6 +724,10 @@ public final class MultitouchManager: @unchecked Sendable {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return unsafe Unmanaged.passUnretained(event)
+        }
+
+        if type == .scrollWheel {
+            return unsafe filterScroll(event)
         }
 
         let buttonNumber = event.getIntegerValueField(.mouseEventButtonNumber)
@@ -799,6 +805,87 @@ public final class MultitouchManager: @unchecked Sendable {
         return unsafe Unmanaged.passUnretained(event)
     }
 
+    // MARK: - Scroll filtering
+
+    /// Three fingers have been seen and not all of them have lifted yet
+    private var scrollLocked = false
+    private var fingersWereDown = false
+    /// Momentum scrolling is ignored until this time
+    private var scrollBlockedUntil: Double = 0
+    private var heldScrolls: [CGEvent] = []
+    private var holdID = 0
+
+    /// How long the start of a scroll waits for a third finger
+    private let scrollHoldSeconds = 0.1
+    private let momentumSeconds = 0.5
+
+    private func noteFingersForScroll(_ count: Int) {
+        if count == 0 {
+            if scrollLocked {
+                scrollBlockedUntil = CACurrentMediaTime() + momentumSeconds
+            }
+            scrollLocked = false
+            fingersWereDown = false
+            return
+        }
+        if !fingersWereDown {
+            fingersWereDown = true
+            scrollBlockedUntil = 0  // a new touch may scroll again
+        }
+        if count == 3 {
+            scrollLocked = true
+            heldScrolls.removeAll()  // the two finger start was not a real scroll
+        }
+    }
+
+    private var scrollIsBlocked: Bool {
+        scrollLocked || CACurrentMediaTime() < scrollBlockedUntil
+    }
+
+    private func filterScroll(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        // Our own replayed events, and real mouse wheels, pass untouched
+        if !isEnabled
+            || event.getIntegerValueField(.eventSourceUserData) == 0x4D44
+            || event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0
+        {
+            return unsafe Unmanaged.passUnretained(event)
+        }
+
+        if scrollIsBlocked {
+            heldScrolls.removeAll()
+            return nil
+        }
+
+        // Phase 1 means "a trackpad scroll has just begun"
+        let began = event.getIntegerValueField(.scrollWheelEventScrollPhase) == 1
+        if began {
+            flushHeldScrolls()
+            holdID += 1
+            let id = holdID
+            DispatchQueue.main.asyncAfter(deadline: .now() + scrollHoldSeconds) { [weak self] in
+                guard let self, self.holdID == id else { return }
+                self.flushHeldScrolls()
+            }
+        }
+
+        if began || !heldScrolls.isEmpty, let copy = event.copy() {
+            heldScrolls.append(copy)
+            return nil
+        }
+        return unsafe Unmanaged.passUnretained(event)
+    }
+
+    /// No third finger arrived, so this was a normal scroll: send it on
+    private func flushHeldScrolls() {
+        let events = heldScrolls
+        heldScrolls.removeAll()
+        guard !scrollIsBlocked else { return }
+        for event in events {
+            event.setIntegerValueField(.eventSourceUserData, value: 0x4D44)
+            event.post(tap: .cgSessionEventTap)
+        }
+    }
+
     // MARK: - Private Methods
 
     private func applyConfiguration() {
@@ -845,6 +932,12 @@ extension MultitouchManager: DeviceMonitorDelegate {
         timestamp: Double
     ) {
         guard isEnabled else { return }
+
+        // Scroll filter state lives on the main thread, where the event tap runs
+        let fingersForScroll = Int(count)
+        DispatchQueue.main.async { [weak self] in
+            self?.noteFingersForScroll(fingersForScroll)
+        }
 
         // Update safe finger count immediately
         currentFingerCount = Int(count)
